@@ -17,12 +17,75 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from agent.i18n import t
 
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
+
+_DEFAULT_KANBAN_TASK_URL_BASE = "https://kanban-live--gbautoxyz.netlify.app"
+
+
+def _is_kanban_task_url_disabled(value: object) -> bool:
+    return str(value if value is not None else "").strip().lower() in {"", "off", "none"}
+
+
+def _configured_kanban_task_url_base(kanban_cfg: dict[str, Any] | None = None) -> str | None:
+    """Return the first explicitly configured task URL base, or the default.
+
+    Empty/off/none are intentional no-link modes, not missing values. Preserve
+    that distinction so fallback resolution does not turn ``HERMES_KANBAN_BOARD_URL=off``
+    into ``off#task=<id>`` or silently re-enable the default link.
+    """
+    for env_name in ("HERMES_KANBAN_TASK_URL_BASE", "HERMES_KANBAN_BOARD_URL"):
+        if env_name in os.environ:
+            value = os.environ[env_name]
+            return None if _is_kanban_task_url_disabled(value) else value.strip()
+
+    cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
+    for key in ("task_url_base", "board_url", "live_board_url"):
+        if key in cfg:
+            value = cfg.get(key)
+            return None if _is_kanban_task_url_disabled(value) else str(value).strip()
+
+    return _DEFAULT_KANBAN_TASK_URL_BASE
+
+
+def _kanban_task_url(task_id: str, kanban_cfg: dict[str, Any] | None = None) -> str | None:
+    """Return the user-facing Kanban board deep link for a task, if enabled.
+
+    The GB shared board lives at the Netlify URL by default. Operators can
+    override it without changing code via ``HERMES_KANBAN_TASK_URL_BASE`` /
+    ``HERMES_KANBAN_BOARD_URL`` or matching ``kanban`` config keys. Values may
+    either be a board root (``https://host/app``) or a format string containing
+    ``{task_id}``. Values ``off``, ``none``, and explicit empty strings disable
+    links. Only the public URL is emitted; no credentials are read.
+    """
+    task_id = str(task_id or "").strip()
+    candidate = _configured_kanban_task_url_base(kanban_cfg)
+    if candidate is None:
+        return None
+    quoted_task_id = quote(task_id, safe="")
+    if "{task_id}" in candidate:
+        return candidate.format(task_id=quoted_task_id)
+    return f"{candidate.rstrip('/')}#task={quoted_task_id}"
+
+
+def _kanban_task_label(task_id: str, platform: str, kanban_cfg: dict[str, Any] | None = None) -> str:
+    """Return the task reference label for a gateway notification.
+
+    Telegram's generic adapter accepts standard Markdown links, then converts
+    them to MarkdownV2 before sending. Keep non-Telegram output unchanged so
+    platform-specific adapters do not receive unexpected markup.
+    """
+    task_id = str(task_id or "")
+    if str(platform or "").lower() == "telegram":
+        task_url = _kanban_task_url(task_id, kanban_cfg)
+        if task_url:
+            return f"[{task_id}]({task_url})"
+    return task_id
 
 
 def _resolve_auto_decompose_settings(
@@ -334,7 +397,9 @@ class GatewayKanbanWatchersMixin:
                             board_slug,
                         )
                         continue
-                    title = (task.title if task else sub["task_id"])[:120]
+                    task_id = sub["task_id"]
+                    task_ref = _kanban_task_label(task_id, platform_str, kanban_cfg)
+                    title = (task.title if task else task_id)[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
                     for ev in d["events"]:
                         kind = ev.kind
@@ -362,25 +427,35 @@ class GatewayKanbanWatchersMixin:
                                 r = lines[0][:160] if lines else task.result[:160]
                                 handoff = f"\n{r}"
                             msg = (
-                                f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
+                                f"✔ {board_tag}{tag}Kanban {task_ref} done"
                                 f" — {title}{handoff}"
                             )
                         elif kind == "blocked":
                             reason = ""
-                            if ev.payload and ev.payload.get("reason"):
+                            preflight = ev.payload.get("preflight") if ev.payload else None
+                            if isinstance(preflight, dict) and preflight.get("missing_skills"):
+                                missing = ", ".join(str(s) for s in preflight.get("missing_skills") or [])
+                                roots = ", ".join(str(r) for r in preflight.get("searched_roots") or []) or "(none)"
+                                hint = str(preflight.get("remediation_hint") or "")
+                                reason = (
+                                    f": forced-skill preflight failed; profile={preflight.get('profile')}; "
+                                    f"missing={missing}; HERMES_HOME={preflight.get('hermes_home')}; "
+                                    f"searched_roots={roots}. {hint}"
+                                )[:900]
+                            elif ev.payload and ev.payload.get("reason"):
                                 reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked{reason}"
+                            msg = f"⏸ {board_tag}{tag}Kanban {task_ref} blocked{reason}"
                         elif kind == "gave_up":
                             err = ""
                             if ev.payload and ev.payload.get("error"):
                                 err = f"\n{str(ev.payload['error'])[:200]}"
                             msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
+                                f"✖ {board_tag}{tag}Kanban {task_ref} gave up "
                                 f"after repeated spawn failures{err}"
                             )
                         elif kind == "crashed":
                             msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} worker crashed "
+                                f"✖ {board_tag}{tag}Kanban {task_ref} worker crashed "
                                 f"(pid gone); dispatcher will retry"
                             )
                         elif kind == "timed_out":
@@ -388,14 +463,14 @@ class GatewayKanbanWatchersMixin:
                             if ev.payload and ev.payload.get("limit_seconds"):
                                 limit = int(ev.payload["limit_seconds"])
                             msg = (
-                                f"⏱ {board_tag}{tag}Kanban {sub['task_id']} timed out "
+                                f"⏱ {board_tag}{tag}Kanban {task_ref} timed out "
                                 f"(max_runtime={limit}s); will retry"
                             )
                         elif kind == "status":
                             new_status = ""
                             if ev.payload and ev.payload.get("status"):
                                 new_status = str(ev.payload["status"])
-                            msg = f"🔄 {board_tag}{tag}Kanban {sub['task_id']} → {new_status}"
+                            msg = f"🔄 {board_tag}{tag}Kanban {task_ref} → {new_status}"
                         else:
                             # archived / unblocked are claimed by TERMINAL_KINDS
                             # (so the cursor advances past them and they can't
