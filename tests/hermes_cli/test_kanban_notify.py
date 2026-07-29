@@ -26,6 +26,208 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
+async def _capture_one_notifier_message(runner, interval=1):
+    _orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_):
+        await _orig_sleep(0)
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=interval),
+            timeout=10.0,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        ("completed", {"summary": "done by worker"}),
+        ("blocked", {"reason": "needs input"}),
+        ("gave_up", {"error": "spawn failed"}),
+        ("crashed", None),
+        ("timed_out", {"limit_seconds": 60}),
+        ("status", {"status": "ready"}),
+    ],
+)
+async def test_telegram_notifier_task_id_is_clickable_deep_link(kind, payload, kanban_home):
+    """Telegram terminal/event pings link the visible full task id itself."""
+    import hermes_cli.kanban_db as kb
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title=f"{kind} task", assignee="worker1")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        if kind == "completed":
+            kb.complete_task(conn, tid, summary=payload["summary"])
+        elif kind == "blocked":
+            kb.block_task(conn, tid, reason=payload["reason"], kind="needs_input")
+        else:
+            kb._append_event(conn, tid, kind=kind, payload=payload)
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    sent: list[str] = []
+
+    async def _send_and_stop(chat_id, msg, metadata=None):
+        sent.append(msg)
+        runner._running = False
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    await _capture_one_notifier_message(runner)
+
+    assert len(sent) == 1
+    msg = sent[0]
+    expected_link = f"[{tid}](https://kanban-live--gbautoxyz.netlify.app#task={tid})"
+    assert expected_link in msg
+    assert f"Kanban {expected_link}" in msg
+
+
+def test_kanban_task_url_supports_env_override(monkeypatch):
+    from gateway.kanban_watchers import _kanban_task_url
+
+    monkeypatch.setenv(
+        "HERMES_KANBAN_TASK_URL_BASE",
+        "https://example.test/board?src=gw&task={task_id}",
+    )
+
+    assert _kanban_task_url("t_abc123") == "https://example.test/board?src=gw&task=t_abc123"
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_value"),
+    [
+        ("HERMES_KANBAN_TASK_URL_BASE", "off"),
+        ("HERMES_KANBAN_TASK_URL_BASE", "none"),
+        ("HERMES_KANBAN_TASK_URL_BASE", ""),
+        ("HERMES_KANBAN_BOARD_URL", "off"),
+        ("HERMES_KANBAN_BOARD_URL", "none"),
+        ("HERMES_KANBAN_BOARD_URL", ""),
+    ],
+)
+def test_telegram_task_label_env_no_link_modes_keep_plain_task_id(monkeypatch, env_name, env_value):
+    from gateway.kanban_watchers import _kanban_task_label, _kanban_task_url
+
+    monkeypatch.setenv(env_name, env_value)
+
+    assert _kanban_task_url("t_probe") is None
+    assert _kanban_task_label("t_probe", "telegram") == "t_probe"
+
+
+@pytest.mark.parametrize("config_key", ["task_url_base", "board_url", "live_board_url"])
+@pytest.mark.parametrize("config_value", ["off", "none", ""])
+def test_telegram_task_label_config_no_link_modes_keep_plain_task_id(config_key, config_value):
+    from gateway.kanban_watchers import _kanban_task_label, _kanban_task_url
+
+    kanban_cfg = {config_key: config_value}
+
+    assert _kanban_task_url("t_probe", kanban_cfg) is None
+    assert _kanban_task_label("t_probe", "telegram", kanban_cfg) == "t_probe"
+
+
+@pytest.mark.asyncio
+async def test_telegram_notifier_env_off_keeps_visible_task_id_without_markdown(kanban_home, monkeypatch):
+    import hermes_cli.kanban_db as kb
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_URL", "off")
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="env off task", assignee="worker1")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        kb.complete_task(conn, tid, summary="done by worker")
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    sent: list[str] = []
+
+    async def _send_and_stop(chat_id, msg, metadata=None):
+        sent.append(msg)
+        runner._running = False
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    await _capture_one_notifier_message(runner)
+
+    assert len(sent) == 1
+    msg = sent[0]
+    assert f"Kanban {tid} done" in msg
+    assert f"[{tid}]" not in msg
+    assert "off#task" not in msg
+
+
+@pytest.mark.asyncio
+async def test_blocked_notifier_surfaces_forced_skill_preflight_details(kanban_home):
+    import hermes_cli.kanban_db as kb
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="missing forced skill", assignee="worker1")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        payload = {
+            "reason": "forced-skill preflight failed for profile worker1",
+            "kind": "capability",
+            "preflight": {
+                "task_id": tid,
+                "profile": "worker1",
+                "hermes_home": str(kanban_home / "profiles" / "worker1"),
+                "searched_roots": [str(kanban_home / "profiles" / "worker1" / "skills")],
+                "requested_skills": ["missing-skill"],
+                "missing_skills": ["missing-skill"],
+                "remediation_hint": "Verify with: hermes -p worker1 skills list.",
+            },
+        }
+        kb._append_event(conn, tid, kind="blocked", payload=payload)
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    sent: list[str] = []
+
+    async def _send_and_stop(chat_id, msg, metadata=None):
+        sent.append(msg)
+        runner._running = False
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    await _capture_one_notifier_message(runner)
+
+    assert len(sent) == 1
+    msg = sent[0]
+    assert "forced-skill preflight failed" in msg
+    assert "profile=worker1" in msg
+    assert "missing=missing-skill" in msg
+    assert f"HERMES_HOME={kanban_home / 'profiles' / 'worker1'}" in msg
+    assert f"searched_roots={kanban_home / 'profiles' / 'worker1' / 'skills'}" in msg
+    assert "hermes -p worker1 skills list" in msg
+    assert "pid gone" not in msg
+
+
 @pytest.mark.asyncio
 async def test_notifier_unsubs_after_completed_event(kanban_home):
     """
