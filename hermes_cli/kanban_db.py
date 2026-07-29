@@ -5722,6 +5722,9 @@ class DispatchResult:
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
+    forced_skill_preflight_failed: list[str] = field(default_factory=list)
+    """Task ids blocked before claim/spawn because forced skills were not
+    resolvable from the target assignee profile's skill roots."""
     timed_out: list[str] = field(default_factory=list)
     """Task ids whose workers exceeded ``max_runtime_seconds``."""
     stale: list[str] = field(default_factory=list)
@@ -5744,6 +5747,182 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+
+
+def _normalize_forced_skill_names(skills: Optional[Iterable[Any]]) -> list[str]:
+    """Return a stable, de-duplicated forced-skill list."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in skills or []:
+        name = str(raw or "").strip()
+        if not name or name in seen:
+            continue
+        cleaned.append(name)
+        seen.add(name)
+    return cleaned
+
+
+def _skill_lookup_keys(root: Path, skill_dir: Path, frontmatter: dict[str, Any]) -> set[str]:
+    """Return identifiers that the CLI preloader would accept for a skill."""
+    keys = {skill_dir.name}
+    try:
+        rel = skill_dir.relative_to(root)
+        rel_str = str(rel)
+        if rel_str and rel_str != ".":
+            keys.add(rel_str)
+    except ValueError:
+        pass
+    fm_name = frontmatter.get("name") if isinstance(frontmatter, dict) else None
+    if fm_name:
+        keys.add(str(fm_name).strip())
+    return {k for k in keys if k}
+
+
+def _preflight_forced_skills_for_profile(
+    *,
+    task_id: str,
+    profile: str,
+    skills: Optional[Iterable[Any]],
+) -> Optional[dict[str, Any]]:
+    """Validate forced skills against the target profile's own skill roots.
+
+    Returns a detailed failure payload when any requested skill is missing.
+    Returns ``None`` when all skills are visible, no skills were requested, or
+    the target profile cannot be resolved in-process. The latter is already
+    guarded by the dispatcher's profile_exists check in real dispatch, but many
+    historical tests monkeypatch that check without creating profile dirs; in
+    that inconsistent test-only state we preserve the old spawn path.
+    """
+    requested = _normalize_forced_skill_names(skills)
+    if not requested:
+        return None
+
+    try:
+        from hermes_cli.profiles import resolve_profile_env
+        from hermes_constants import (
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+        from agent.skill_utils import (
+            _external_dirs_cache_clear,
+            get_all_skills_dirs,
+            iter_skill_index_files,
+            parse_frontmatter,
+        )
+    except Exception:
+        return None
+
+    try:
+        hermes_home = resolve_profile_env(profile)
+    except Exception:
+        return None
+
+    token = set_hermes_home_override(hermes_home)
+    try:
+        _external_dirs_cache_clear()
+        roots = get_all_skills_dirs()
+        visible: set[str] = set()
+        searched_roots = [str(root) for root in roots]
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for skill_md in iter_skill_index_files(root, "SKILL.md"):
+                skill_dir = skill_md.parent
+                try:
+                    raw = skill_md.read_text(encoding="utf-8")[:4000]
+                    frontmatter, _ = parse_frontmatter(raw)
+                except Exception:
+                    frontmatter = {}
+                visible.update(_skill_lookup_keys(root, skill_dir, frontmatter))
+    finally:
+        try:
+            _external_dirs_cache_clear()
+        except Exception:
+            pass
+        reset_hermes_home_override(token)
+
+    missing = [name for name in requested if name not in visible]
+    if not missing:
+        return None
+
+    return {
+        "task_id": task_id,
+        "profile": profile,
+        "hermes_home": hermes_home,
+        "searched_roots": searched_roots,
+        "requested_skills": requested,
+        "missing_skills": missing,
+        "remediation_hint": (
+            f"Install or expose the missing skill(s) for profile {profile!r}. "
+            f"Verify with: hermes -p {profile} skills list. "
+            "If the skill is shared, add its parent directory to that profile's "
+            "skills.external_dirs."
+        ),
+    }
+
+
+def _block_forced_skill_preflight_failure(
+    conn: sqlite3.Connection,
+    task_id: str,
+    payload: dict[str, Any],
+) -> bool:
+    """Persist a deterministic, actionable forced-skill preflight block."""
+    missing = ", ".join(payload.get("missing_skills") or [])
+    profile = str(payload.get("profile") or "")
+    hermes_home = str(payload.get("hermes_home") or "")
+    roots = payload.get("searched_roots") or []
+    roots_text = ", ".join(str(r) for r in roots) or "(none)"
+    reason = (
+        f"forced-skill preflight failed for profile {profile}: "
+        f"missing {missing}; HERMES_HOME={hermes_home}; searched roots: "
+        f"{roots_text}. {payload.get('remediation_hint')}"
+    )
+    with write_txn(conn):
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status = 'blocked',
+                   claim_lock = NULL,
+                   claim_expires = NULL,
+                   worker_pid = NULL,
+                   block_kind = 'capability',
+                   last_failure_error = ?
+             WHERE id = ? AND status IN ('ready', 'review')
+            """,
+            (reason[:500], task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _synthesize_ended_run(
+            conn,
+            task_id,
+            outcome="blocked",
+            summary=reason,
+            metadata=payload,
+        )
+        _append_event(
+            conn,
+            task_id,
+            "forced_skill_preflight_failed",
+            payload,
+            run_id=run_id,
+        )
+        _append_event(
+            conn,
+            task_id,
+            "blocked",
+            {"reason": reason, "kind": "capability", "preflight": payload},
+            run_id=run_id,
+        )
+    _fire_kanban_lifecycle_hook(
+        "kanban_task_blocked",
+        task_id,
+        board=get_current_board(),
+        assignee=profile,
+        run_id=run_id,
+        reason=reason,
+    )
+    return True
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -7241,6 +7420,18 @@ def _dispatch_once_locked(
                         {"reason": guard_reason},
                     )
             continue
+        task_for_preflight = get_task(conn, row["id"])
+        forced_skills = task_for_preflight.skills if task_for_preflight else None
+        preflight_failure = _preflight_forced_skills_for_profile(
+            task_id=row["id"],
+            profile=row_assignee,
+            skills=forced_skills,
+        )
+        if preflight_failure is not None:
+            result.forced_skill_preflight_failed.append(row["id"])
+            if not dry_run:
+                _block_forced_skill_preflight_failure(conn, row["id"], preflight_failure)
+            continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
             # Increment per-profile counter even in dry_run so the cap
@@ -7340,6 +7531,18 @@ def _dispatch_once_locked(
             profile_exists = None  # type: ignore[assignment]
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
+            continue
+        review_preflight_failure = _preflight_forced_skills_for_profile(
+            task_id=row["id"],
+            profile=row["assignee"],
+            skills=["sdlc-review"],
+        )
+        if review_preflight_failure is not None:
+            result.forced_skill_preflight_failed.append(row["id"])
+            if not dry_run:
+                _block_forced_skill_preflight_failure(
+                    conn, row["id"], review_preflight_failure
+                )
             continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))

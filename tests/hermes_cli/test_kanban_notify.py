@@ -26,6 +26,73 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
+async def _capture_one_notifier_message(runner, interval=1):
+    _orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_):
+        await _orig_sleep(0)
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=interval),
+            timeout=10.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_blocked_notifier_surfaces_forced_skill_preflight_details(kanban_home):
+    import hermes_cli.kanban_db as kb
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="missing forced skill", assignee="worker1")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+        payload = {
+            "reason": "forced-skill preflight failed for profile worker1",
+            "kind": "capability",
+            "preflight": {
+                "task_id": tid,
+                "profile": "worker1",
+                "hermes_home": str(kanban_home / "profiles" / "worker1"),
+                "searched_roots": [str(kanban_home / "profiles" / "worker1" / "skills")],
+                "requested_skills": ["missing-skill"],
+                "missing_skills": ["missing-skill"],
+                "remediation_hint": "Verify with: hermes -p worker1 skills list.",
+            },
+        }
+        kb._append_event(conn, tid, kind="blocked", payload=payload)
+    finally:
+        conn.close()
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    sent: list[str] = []
+
+    async def _send_and_stop(chat_id, msg, metadata=None):
+        sent.append(msg)
+        runner._running = False
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    await _capture_one_notifier_message(runner)
+
+    assert len(sent) == 1
+    msg = sent[0]
+    assert "forced-skill preflight failed" in msg
+    assert "profile=worker1" in msg
+    assert "missing=missing-skill" in msg
+    assert f"HERMES_HOME={kanban_home / 'profiles' / 'worker1'}" in msg
+    assert f"searched_roots={kanban_home / 'profiles' / 'worker1' / 'skills'}" in msg
+    assert "hermes -p worker1 skills list" in msg
+    assert "pid gone" not in msg
+
+
 @pytest.mark.asyncio
 async def test_notifier_unsubs_after_completed_event(kanban_home):
     """
