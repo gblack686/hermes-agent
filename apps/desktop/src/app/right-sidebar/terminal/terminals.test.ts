@@ -3,6 +3,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const STORAGE_KEY = 'hermes.desktop.terminals.v1'
 
+function installLocalStorageMock() {
+  const values = new Map<string, string>()
+
+  const storage = {
+    clear: vi.fn(() => values.clear()),
+    getItem: vi.fn((key: string) => values.get(key) ?? null),
+    key: vi.fn((index: number) => Array.from(values.keys())[index] ?? null),
+    get length() {
+      return values.size
+    },
+    removeItem: vi.fn((key: string) => values.delete(key)),
+    setItem: vi.fn((key: string, value: string) => values.set(key, String(value)))
+  } satisfies Storage
+
+  Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
+}
+
 async function loadTerminalStore() {
   vi.doMock('@/store/session', () => ({
     $currentCwd: atom('/workspace')
@@ -13,7 +30,7 @@ async function loadTerminalStore() {
 
 describe('terminal store persistence', () => {
   beforeEach(() => {
-    window.localStorage.clear()
+    installLocalStorageMock()
     vi.resetModules()
   })
 
@@ -54,6 +71,21 @@ describe('terminal store persistence', () => {
       activeTerminalId: userId,
       terminals: [{ auto: false, cwd: '/repo', id: userId, reviveBuffer: 'recent scrollback', title: 'server' }]
     })
+  })
+
+  it('records explicit focus intent when the user selects or cycles tabs', async () => {
+    const { createTerminal, cycleTerminal, selectTerminal } = await loadTerminalStore()
+    const { consumeTerminalFocusIntent } = await import('./focus-intent')
+
+    const firstId = createTerminal('/repo/one')
+    const secondId = createTerminal('/repo/two')
+
+    selectTerminal(firstId)
+    expect(consumeTerminalFocusIntent(firstId)).toBe(true)
+    expect(consumeTerminalFocusIntent(firstId)).toBe(false)
+
+    cycleTerminal(1)
+    expect(consumeTerminalFocusIntent(secondId)).toBe(true)
   })
 
   it('never attaches a revive buffer to an agent tab', async () => {

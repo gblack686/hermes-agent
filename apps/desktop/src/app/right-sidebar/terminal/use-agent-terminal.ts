@@ -9,6 +9,7 @@ import { useTheme } from '@/themes/context'
 
 import { registerAgentTerminalWriter } from './agent-terminal-stream'
 import { makeTerminalReader, registerTerminalReader } from './buffer'
+import { consumeTerminalFocusIntent } from './focus-intent'
 import { resolveSurfaceColor, terminalTheme } from './selection'
 
 // Read-only terminal for an agent background process: a write-only xterm (no PTY,
@@ -118,6 +119,9 @@ export function useAgentTerminal({ active, id, procId }: { active: boolean; id: 
   }, [renderedMode, themeName])
 
   // A visibility:hidden xterm doesn't paint — refit + redraw on re-activation.
+  // Keyboard focus is intentionally separate: background agent output/tab
+  // activation must not steal focus from the composer unless a user action
+  // recorded explicit terminal focus intent.
   useEffect(() => {
     if (!active) {
       return
@@ -129,14 +133,14 @@ export function useAgentTerminal({ active, id, procId }: { active: boolean; id: 
       fitRef.current?.()
       webglRef.current?.clearTextureAtlas()
       term?.refresh(0, term.rows - 1)
-      // Take focus on activation (parity with the user terminal) so the active
-      // agent tab holds focus and ⌘W's isFocusWithin('[data-terminal]') routes
-      // the close to this tab rather than to a preview.
-      term?.focus()
+
+      if (consumeTerminalFocusIntent(id)) {
+        term?.focus()
+      }
     })
 
     return () => cancelAnimationFrame(frame)
-  }, [active])
+  }, [active, id])
 
   return { hostRef }
 }
