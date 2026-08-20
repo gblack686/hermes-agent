@@ -24,7 +24,6 @@ from agent.i18n import t
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
 
-
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -334,7 +333,8 @@ class GatewayKanbanWatchersMixin:
                             board_slug,
                         )
                         continue
-                    title = (task.title if task else sub["task_id"])[:120]
+                    task_id = sub["task_id"]
+                    title = (task.title if task else task_id)[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
                     for ev in d["events"]:
                         kind = ev.kind
@@ -367,7 +367,17 @@ class GatewayKanbanWatchersMixin:
                             )
                         elif kind == "blocked":
                             reason = ""
-                            if ev.payload and ev.payload.get("reason"):
+                            preflight = ev.payload.get("preflight") if ev.payload else None
+                            if isinstance(preflight, dict) and preflight.get("missing_skills"):
+                                missing = ", ".join(str(s) for s in preflight.get("missing_skills") or [])
+                                roots = ", ".join(str(r) for r in preflight.get("searched_roots") or []) or "(none)"
+                                hint = str(preflight.get("remediation_hint") or "")
+                                reason = (
+                                    f": forced-skill preflight failed; profile={preflight.get('profile')}; "
+                                    f"missing={missing}; HERMES_HOME={preflight.get('hermes_home')}; "
+                                    f"searched_roots={roots}. {hint}"
+                                )[:900]
+                            elif ev.payload and ev.payload.get("reason"):
                                 reason = f": {str(ev.payload['reason'])[:160]}"
                             msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked{reason}"
                         elif kind == "gave_up":

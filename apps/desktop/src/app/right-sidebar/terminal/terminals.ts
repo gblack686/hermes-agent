@@ -6,6 +6,7 @@ import { $currentCwd } from '@/store/session'
 import { setTerminalTakeover } from '../store'
 
 import { seedAgentTerminalCommand } from './agent-terminal-stream'
+import { requestTerminalFocus } from './focus-intent'
 
 /** One in-app terminal tab. `id` is the renderer-side handle (distinct from the
  *  PTY session id the main process mints); each instance owns its own shell. */
@@ -154,6 +155,7 @@ export function createTerminal(cwd: string = $currentCwd.get()): string {
   const id = newId()
   $terminals.set([...$terminals.get(), { id, title: 'Terminal', auto: true, cwd, kind: 'user' }])
   $activeTerminalId.set(id)
+  requestTerminalFocus(id)
 
   return id
 }
@@ -197,6 +199,7 @@ export function openAgentTerminal(procId: string, title: string): void {
   }
 
   $activeTerminalId.set(id)
+  requestTerminalFocus(id)
   setTerminalTakeover(true)
 }
 
@@ -212,6 +215,7 @@ export function ensureTerminal(): void {
 export function selectTerminal(id: string): void {
   if ($terminals.get().some(term => term.id === id)) {
     $activeTerminalId.set(id)
+    requestTerminalFocus(id)
   }
 }
 
@@ -228,7 +232,9 @@ export function cycleTerminal(direction: 1 | -1): void {
     list.findIndex(term => term.id === $activeTerminalId.get())
   )
 
-  $activeTerminalId.set(list[(current + direction + list.length) % list.length].id)
+  const nextId = list[(current + direction + list.length) % list.length].id
+  $activeTerminalId.set(nextId)
+  requestTerminalFocus(nextId)
 }
 
 /** Drop a terminal. Focus slides to the neighbor that fills its slot; closing

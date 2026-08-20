@@ -14,6 +14,7 @@ import { useTheme } from '@/themes/context'
 import { $terminalInjection } from '../store'
 
 import { makeTerminalReader, registerTerminalReader } from './buffer'
+import { consumeTerminalFocusIntent } from './focus-intent'
 import {
   isAddSelectionShortcut,
   resolveSurfaceColor,
@@ -811,7 +812,8 @@ export function useTerminalSession({
 
   // On (re)activation: a WebGL terminal doesn't paint while visibility:hidden, so
   // it reveals a stale/garbled frame. Refit, rebuild the glyph atlas, and force a
-  // full redraw against the live buffer, then focus.
+  // full redraw against the live buffer. Keyboard focus is separately guarded by
+  // explicit terminal focus intent so chat/tool renders cannot steal the cursor.
   useEffect(() => {
     if (!active || status !== 'open') {
       return
@@ -823,11 +825,14 @@ export function useTerminalSession({
       fitRef.current?.()
       webglRef.current?.clearTextureAtlas()
       term?.refresh(0, term.rows - 1)
-      term?.focus()
+
+      if (consumeTerminalFocusIntent(id)) {
+        term?.focus()
+      }
     })
 
     return () => cancelAnimationFrame(frame)
-  }, [active, status])
+  }, [active, id, status])
 
   // Flush a queued command (e.g. a provider-disconnect) into the live session.
   // Only the active tab runs it (so a broadcast doesn't fan out to every shell);
